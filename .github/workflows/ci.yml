@@ -1,0 +1,62 @@
+# Nombre que aparece en la pestaña "Actions" de tu repositorio en GitHub
+name: CI
+
+# Eventos que disparan este workflow:
+on:
+  push:              # Se ejecuta automáticamente al hacer git push a cualquier rama
+  pull_request:      # Se ejecuta al abrir o actualizar un Pull Request
+  workflow_dispatch: # Habilita el botón verde "Run workflow" para ejecutarlo manualmente
+
+# Permisos mínimos de seguridad para el token temporal de GitHub
+permissions:
+  contents: read
+
+# Control de concurrencia para cancelar ejecuciones duplicadas en la misma rama
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Type-check, Unit Tests, Build and SonarQube
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      # 1. Descarga el código fuente con historial completo (necesario para SonarQube)
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      # 2. Instala Node.js 20 y activa caché de npm
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      # 3. Instala dependencias exactas desde package-lock.json
+      - name: Install dependencies
+        run: npm ci
+
+      # 4. Verifica tipos de TypeScript
+      - name: Type-check
+        run: npm run typecheck
+
+      # 5. Ejecuta pruebas unitarias con Vitest (usando 'vitest run' para que no se quede en modo watch)
+      - name: Run Unit Tests
+        run: npx vitest run
+
+      # 6. Verifica que la compilación de producción con Vite funcione sin errores
+      - name: Build project
+        run: npm run build
+
+      # 7. Envía el análisis estático de calidad y seguridad a SonarQube Cloud
+      - name: SonarQube Scan
+        if: always()
+        uses: SonarSource/sonarqube-scan-action@v7
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+        with:
+          args: -Dsonar.qualitygate.wait=true
