@@ -12,6 +12,8 @@ import type {
 
 const MAX_HEALTH = 100;
 const SPEED_X = 220;
+/** Sprint (doble toque A/D): 1.8× la velocidad de caminar. */
+const RUN_SPEED_MULTIPLIER = 1.8;
 const SPEED_DEPTH = 150;
 const GRAVITY = 1700;
 const JUMP_VELOCITY = 620;
@@ -24,8 +26,8 @@ const SPECIAL_DAMAGE = 20;
 const MELEE_WIDTH = 64;
 const MELEE_HEIGHT = 56;
 export const MELEE_DEPTH_TOLERANCE = 42;
-const BODY_WIDTH = 44;
-const BODY_HEIGHT = 74;
+const BODY_WIDTH = 70;
+const BODY_HEIGHT = 120;
 const HURT_DURATION = 0.3;
 const KNOCKBACK_DURATION = 0.18;
 const KNOCKBACK_SPEED = 150;
@@ -127,7 +129,11 @@ export class Player {
 
     if (this.moving) {
       const length = Math.hypot(axisX, axisY);
-      this.position.x += (axisX / length) * SPEED_X * dt;
+      // Sprint: velocidad horizontal claramente superior mientras running
+      // y se mantenga pulsada la dirección (1.8× walk = 396 px/s).
+      const horizontalSpeed =
+        this.running && axisX !== 0 ? SPEED_X * RUN_SPEED_MULTIPLIER : SPEED_X;
+      this.position.x += (axisX / length) * horizontalSpeed * dt;
       this.position.groundY += (axisY / length) * SPEED_DEPTH * dt;
 
       if (axisX !== 0) {
@@ -273,6 +279,14 @@ export class Player {
     this.comboStep = 0;
     this.comboTimer = 0;
     this.hitConfirmed = false;
+  }
+
+  heal(amount: number): void {
+    if (amount <= 0) {
+      return;
+    }
+
+    this.health = Math.min(this.maxHealth, this.health + amount);
   }
 
   receiveEnemyHit(amount: number, sourceX: number): boolean {

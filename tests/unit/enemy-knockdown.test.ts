@@ -38,7 +38,7 @@ describe("aturdimiento sin retroceso (golpes 1-6)", () => {
     expect(Math.abs(enemy.position.groundY - startY)).toBeLessThanOrEqual(1);
   });
 
-  it("cada impacto reinicia el timer a 0.25 s y al expirar reanuda chase", () => {
+  it("cada impacto reinicia el timer a 0.25 s y al expirar reanuda chase (con retreat)", () => {
     const enemy = new Enemy("basic", 300, 400);
     enemy.receiveHit(10, 100, 400);
     updateFor(enemy, 0.15);
@@ -87,7 +87,7 @@ describe("ciclo de derribo (FR-009)", () => {
     expect(enemy.state).toBe("gettingUp");
 
     updateFor(enemy, 0.5);
-    expect(enemy.state).toBe("chase");
+    expect(["hesitate", "chase"]).toContain(enemy.state);
   });
 
   it("el vuelo incluye retroceso horizontal", () => {

@@ -1,5 +1,6 @@
 import { GameEngine } from "./GameEngine";
 import { InputHandler } from "./InputHandler";
+import { Renderer } from "./Renderer";
 import { SoundSynth } from "./SoundSynth";
 import { SpriteSheetLoader } from "./SpriteSheetLoader";
 
@@ -16,13 +17,18 @@ async function boot(target: HTMLCanvasElement): Promise<void> {
     thirdSheet,
     enemyMainSheet,
     enemyKnockdownSheet,
+    zoneBgsResult,
+    propsResult,
   ] = await Promise.allSettled([
     SpriteSheetLoader.loadSheet1(),
     SpriteSheetLoader.loadSheet2(),
     SpriteSheetLoader.loadSheet3(),
     SpriteSheetLoader.loadEnemyMain(),
     SpriteSheetLoader.loadEnemyKnockdown(),
+    SpriteSheetLoader.loadZoneBackgrounds(),
+    SpriteSheetLoader.loadPropsSheet(),
   ]);
+
   const spriteSet = SpriteSheetLoader.createSpriteSet(
     firstSheet,
     secondSheet,
@@ -32,12 +38,19 @@ async function boot(target: HTMLCanvasElement): Promise<void> {
     enemyMainSheet,
     enemyKnockdownSheet,
   );
+  const zoneStreets = SpriteSheetLoader.createZoneTextures(zoneBgsResult);
+  const propsSheet = SpriteSheetLoader.createPropsSheet(propsResult);
+
+  const renderer = await Renderer.create(target, zoneStreets);
+
   const engine = new GameEngine(
     target,
+    renderer,
     new InputHandler(),
     new SoundSynth(),
     spriteSet,
     enemySprites,
+    propsSheet,
   );
   engine.start();
 }

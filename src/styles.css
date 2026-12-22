@@ -237,6 +237,37 @@ body {
   border-radius: 4px;
 }
 
+/* Señal GO al limpiar una zona (sin <img>/<audio>/<video>) */
+.go-signal {
+  position: absolute;
+  top: 42%;
+  right: 8%;
+  z-index: 5;
+  pointer-events: none;
+  font-size: clamp(1.6rem, 5vw, 3rem);
+  font-weight: 700;
+  letter-spacing: 0.22em;
+  color: var(--neon);
+  text-shadow:
+    0 0 16px rgba(255, 209, 102, 0.85),
+    0 4px 0 #7a3d00;
+  animation: go-blink 1s steps(2, end) infinite;
+}
+
+.go-signal.is-hidden {
+  display: none;
+}
+
+@keyframes go-blink {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.35;
+  }
+}
+
 @media (max-width: 640px) {
   body {
     padding: 0.75rem;

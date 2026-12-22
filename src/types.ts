@@ -6,6 +6,7 @@ export type EnemyKind = "basic" | "fast";
 
 export type EnemyState =
   | "chase"
+  | "hesitate"
   | "attack"
   | "stagger"
   | "air"
@@ -118,3 +119,85 @@ export interface Spark {
   color: string;
   size: number;
 }
+
+export type RenderMode = "pixi" | "canvas";
+
+export interface Drawable {
+  kind: "sprite" | "rect" | "ellipse";
+  groundY: number;
+  zBias: number;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  fill?: string | null;
+  alpha?: number;
+  image?: HTMLImageElement | null;
+  rect?: PoseRect | null;
+  flipX?: boolean;
+  tint?: number | null;
+  filter?: string | null;
+}
+
+export interface FrameCamera {
+  x: number;
+  shakeX: number;
+  shakeY: number;
+}
+
+export interface CameraLock {
+  triggerX: number;
+  cameraX: number;
+  arenaMinX: number;
+  arenaMaxX: number;
+  triggered: boolean;
+  cleared: boolean;
+}
+
+export interface Zone {
+  index: number;
+  minX: number;
+  maxX: number;
+  bounds: PlayfieldBounds;
+  props: Prop[];
+  cleared: boolean;
+  waveActive: boolean;
+  locks: CameraLock[];
+}
+
+export interface Camera {
+  x: number;
+  shakeOffsetX: number;
+  shakeOffsetY: number;
+}
+
+export type PropKind = "bottle" | "crate";
+
+export type PropState = "intact" | "broken" | "destroyed";
+
+export interface Prop {
+  id: number;
+  kind: PropKind;
+  state: PropState;
+  x: number;
+  groundY: number;
+  frameIndex: number;
+  width: number;
+  height: number;
+}
+
+export interface Chicken {
+  x: number;
+  groundY: number;
+  collected: boolean;
+  frameIndex: number;
+}
+
+export interface PropsSheet {
+  image: HTMLImageElement;
+  rects: PoseRect[];
+}
+
+export type AudioSourceKey = "bgm" | "punchLight" | "punchHeavy" | "breakCrate";
+
+export type PropHitResult = "none" | "broke" | "destroyed";

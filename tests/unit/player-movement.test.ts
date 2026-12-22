@@ -82,6 +82,37 @@ describe("bandera running desde el doble toque", () => {
     expect(player.pose).toBe("walk");
   });
 
+  it("sprint horizontal ≈ 1.8× la velocidad de caminar", () => {
+    const walker = new Player(100, 400);
+    const runner = new Player(100, 400);
+    const dt = 0.05;
+
+    walker.update(dt, createInput(1, false), BOUNDS);
+    runner.update(dt, createInput(1, true), BOUNDS);
+
+    const walkDx = walker.position.x - 100;
+    const runDx = runner.position.x - 100;
+
+    expect(walkDx).toBeGreaterThan(0);
+    expect(runDx).toBeGreaterThan(walkDx * 1.75);
+    expect(runDx).toBeLessThanOrEqual(walkDx * 1.85 + 0.01);
+  });
+
+  it("mantiene la velocidad de sprint en frames consecutivos", () => {
+    const player = new Player(100, 400);
+    const dt = 0.05;
+
+    player.update(dt, createInput(1, true), BOUNDS);
+    const first = player.position.x - 100;
+
+    const mid = player.position.x;
+    player.update(dt, createInput(1, true), BOUNDS);
+    const second = player.position.x - mid;
+
+    expect(first).toBeGreaterThan(0);
+    expect(second).toBeCloseTo(first, 5);
+  });
+
   it("la guarda tiene prioridad sobre la pose run", () => {
     const player = new Player(100, 400);
     const guarding = {

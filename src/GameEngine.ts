@@ -1,16 +1,24 @@
 import { Enemy } from "./Enemy";
 import { MELEE_DEPTH_TOLERANCE, Player } from "./Player";
+import { Props } from "./Props";
+import type { Renderer } from "./Renderer";
 import { frameIndexAt, imageForPose } from "./SpriteSheetLoader";
 import type { InputHandler } from "./InputHandler";
 import type { SoundSynth } from "./SoundSynth";
 import type {
   AttackSpec,
+  Camera,
+  CameraLock,
+  Chicken,
   EnemySprites,
   PlayfieldBounds,
   PoseRect,
+  Prop,
+  PropsSheet,
   Spark,
   SpriteSet,
   SustainedKind,
+  Zone,
 } from "./types";
 
 const ENEMY_ANIM_FRAME_MS = 140;
@@ -22,24 +30,83 @@ const SPARK_COLORS_IMPACT = ["#ffd23f", "#ffffff"] as const;
 const SPARK_COLORS_BLOCK = ["#4aa8ff"] as const;
 const EMPTY_RECT: PoseRect = { sx: 0, sy: 0, sw: 0, sh: 0 };
 
-const BOUNDS: PlayfieldBounds = {
-  minX: 50,
-  maxX: 910,
-  minGroundY: 300,
-  maxGroundY: 505,
-};
+const VIEW_W = 960;
+const ZONES = 3;
+const ZONE_WIDTH = 1920;
+const ZONE_MARGIN = 50;
+const MAX_FRONT_ATTACKERS = 2;
+const GROUND_MIN_Y = 390;
+const GROUND_MAX_Y = 505;
 
-const PLAYER_START_X = 480;
+const PLAYER_START_X = 80;
 const PLAYER_START_Y = 430;
-const DUMMY_X = 640;
-const DUMMY_Y = 390;
-const HORIZON_Y = 250;
 const WAVE_PAUSE = 1.2;
 const INITIAL_WAVE_DELAY = 0.8;
-const ENEMY_SEPARATION = 42;
+const ENEMY_SEPARATION = 68;
 const SUSTAINED_DAMAGE = 10;
 const SUSTAINED_DASH_KNOCKBACK_SCALE = 1.5;
-const BUILDINGS = [0, 90, 210, 330, 470, 610, 740, 870];
+const CHICKEN_PICKUP_DX = 28;
+const CHICKEN_PICKUP_DY = 24;
+const CAMERA_LOCK_LEAD = 40;
+/** Velocidad máxima de paneo de cámara al liberar el Camera Lock (px/s). */
+const CAMERA_PAN_SPEED = 320;
+/** Tope de dt para el paneo: evita un salto grande tras una pausa larga. */
+const CAMERA_PAN_MAX_DT = 0.05;
+
+const LAMPS: readonly (readonly { x: number; y: number }[])[] = [
+  [{ x: 400, y: 260 }, { x: 1400, y: 260 }],
+  [{ x: 2300, y: 260 }, { x: 3300, y: 260 }],
+  [{ x: 4200, y: 260 }, { x: 5200, y: 260 }],
+];
+
+/** Puntos de emboscada por zona (coords mundo): trigger, cámara fija, arena. */
+const ZONE_LOCKS: readonly (readonly Omit<
+  CameraLock,
+  "triggered" | "cleared"
+>[])[] = [
+  [
+    {
+      triggerX: 560,
+      cameraX: 40,
+      arenaMinX: 50,
+      arenaMaxX: 960,
+    },
+    {
+      triggerX: 1280,
+      cameraX: 960,
+      arenaMinX: 980,
+      arenaMaxX: 1870,
+    },
+  ],
+  [
+    {
+      triggerX: 2480,
+      cameraX: 1960,
+      arenaMinX: 1970,
+      arenaMaxX: 2880,
+    },
+    {
+      triggerX: 3200,
+      cameraX: 2880,
+      arenaMinX: 2900,
+      arenaMaxX: 3790,
+    },
+  ],
+  [
+    {
+      triggerX: 4400,
+      cameraX: 3880,
+      arenaMinX: 3890,
+      arenaMaxX: 4800,
+    },
+    {
+      triggerX: 5120,
+      cameraX: 4800,
+      arenaMinX: 4820,
+      arenaMaxX: 5710,
+    },
+  ],
+];
 
 interface KeyCap {
   element: HTMLElement;
@@ -50,10 +117,10 @@ interface KeyCap {
 type DrawableActor = Player | Enemy;
 
 export class GameEngine {
-  private readonly canvas: HTMLCanvasElement;
-  private readonly ctx: CanvasRenderingContext2D;
+  private readonly renderer: Renderer;
   private readonly input: InputHandler;
   private readonly sound: SoundSynth;
+  private readonly propsApi: Props;
 
   private readonly healthFill: HTMLElement;
   private readonly healthBar: HTMLElement;
@@ -62,10 +129,10 @@ export class GameEngine {
   private readonly enemyHealthBar: HTMLElement;
   private readonly muteIndicator: HTMLElement;
   private readonly overlay: HTMLElement;
+  private readonly goSignal: HTMLElement;
   private readonly keyCaps: KeyCap[];
 
   private player = new Player(PLAYER_START_X, PLAYER_START_Y);
-  private readonly dummy = Enemy.createDummy(DUMMY_X, DUMMY_Y);
   private enemies: Enemy[] = [];
   private hudEnemy: Enemy | null = null;
   private sparks: Spark[] = [];
@@ -73,6 +140,11 @@ export class GameEngine {
   private shakeTimer = 0;
   private sustainedKind: SustainedKind | null = null;
   private readonly sustainedHits = new Set<Enemy>();
+  private zones: Zone[] = [];
+  private zoneIndex = 0;
+  private chickens: Chicken[] = [];
+  private camera: Camera = { x: 0, shakeOffsetX: 0, shakeOffsetY: 0 };
+  private activeLock: CameraLock | null = null;
   private waveNumber = 0;
   private waveTimer = INITIAL_WAVE_DELAY;
   private gameOver = false;
@@ -82,22 +154,18 @@ export class GameEngine {
   private lastEnemyHealthPercent = -1;
 
   constructor(
-    canvas: HTMLCanvasElement,
+    _canvas: HTMLCanvasElement,
+    renderer: Renderer,
     input: InputHandler,
     sound: SoundSynth,
     readonly spriteSet: SpriteSet | null,
     readonly enemySprites: EnemySprites | null = null,
+    readonly propsSheet: PropsSheet | null = null,
   ) {
-    const context = canvas.getContext("2d");
-
-    if (!context) {
-      throw new Error("No se pudo obtener el contexto 2D del canvas");
-    }
-
-    this.canvas = canvas;
-    this.ctx = context;
+    this.renderer = renderer;
     this.input = input;
     this.sound = sound;
+    this.propsApi = new Props(propsSheet);
 
     this.healthFill = this.requireElement("#health-fill");
     this.healthBar = this.requireElement(".health__bar");
@@ -106,6 +174,7 @@ export class GameEngine {
     this.enemyHealthBar = this.requireElement(".health--enemy .health__bar");
     this.muteIndicator = this.requireElement("#mute-indicator");
     this.overlay = this.requireElement("#game-over");
+    this.goSignal = this.requireElement("#go-signal");
     this.keyCaps = Array.from(
       document.querySelectorAll<HTMLElement>("[data-keys]"),
     ).map((element) => ({
@@ -135,16 +204,145 @@ export class GameEngine {
     this.waveTimer = INITIAL_WAVE_DELAY;
     this.gameOver = false;
     this.overlay.classList.add("is-hidden");
+    this.goSignal.classList.add("is-hidden");
     this.lastHealthPercent = -1;
     this.hudEnemy = null;
     this.lastEnemyHealthPercent = -1;
     this.sparks = [];
     this.hitStopTimer = 0;
     this.shakeTimer = 0;
+    this.chickens = [];
+    this.zoneIndex = 0;
+    this.camera = { x: 0, shakeOffsetX: 0, shakeOffsetY: 0 };
+    this.activeLock = null;
+    this.zones = this.buildZones();
+    this.enterZone(0);
     this.enemyHud.classList.add("is-hidden");
     this.enemyHealthFill.style.width = "100%";
     this.enemyHealthBar.setAttribute("aria-valuenow", "100");
     this.updateHud();
+  }
+
+  private buildZones(): Zone[] {
+    const zones: Zone[] = [];
+
+    for (let index = 0; index < ZONES; index += 1) {
+      const minX = index * ZONE_WIDTH;
+      const maxX = minX + ZONE_WIDTH;
+      const bounds: PlayfieldBounds = {
+        minX: minX + ZONE_MARGIN,
+        maxX: maxX - ZONE_MARGIN,
+        minGroundY: GROUND_MIN_Y,
+        maxGroundY: GROUND_MAX_Y,
+      };
+      const lockDefs = ZONE_LOCKS[index] ?? ZONE_LOCKS[0] ?? [];
+
+      zones.push({
+        index,
+        minX,
+        maxX,
+        bounds,
+        props: [],
+        cleared: false,
+        waveActive: false,
+        locks: lockDefs.map((def) => ({
+          ...def,
+          triggered: false,
+          cleared: false,
+        })),
+      });
+    }
+
+    return zones;
+  }
+
+  private enterZone(index: number): void {
+    const zone = this.zones[index];
+
+    if (!zone) {
+      return;
+    }
+
+    zone.cleared = false;
+    zone.waveActive = false;
+    zone.locks = (ZONE_LOCKS[index] ?? ZONE_LOCKS[0] ?? []).map((def) => ({
+      ...def,
+      triggered: false,
+      cleared: false,
+    }));
+    zone.props = this.propsApi.spawnForZone(index);
+    this.chickens = [];
+    this.waveTimer = INITIAL_WAVE_DELAY;
+    this.waveNumber = 0;
+    this.activeLock = null;
+    this.goSignal.classList.add("is-hidden");
+    this.camera.x = zone.minX;
+  }
+
+  private activeZone(): Zone {
+    return (
+      this.zones[this.zoneIndex] ?? {
+        index: 0,
+        minX: 0,
+        maxX: ZONE_WIDTH,
+        bounds: {
+          minX: ZONE_MARGIN,
+          maxX: ZONE_WIDTH - ZONE_MARGIN,
+          minGroundY: GROUND_MIN_Y,
+          maxGroundY: GROUND_MAX_Y,
+        },
+        props: [],
+        cleared: true,
+        waveActive: false,
+        locks: [],
+      }
+    );
+  }
+
+  private activeBounds(): PlayfieldBounds {
+    const zone = this.activeZone();
+
+    if (this.activeLock) {
+      // Arena = vista visible actual (sin teletransporte de cámara)
+      const viewMin = this.camera.x;
+      const viewMax = this.camera.x + VIEW_W;
+      const margin = 24;
+      return {
+        minX: clamp(viewMin + margin, zone.minX + ZONE_MARGIN, zone.maxX - ZONE_MARGIN - 120),
+        maxX: clamp(viewMax - margin, zone.minX + ZONE_MARGIN + 120, zone.maxX - ZONE_MARGIN),
+        minGroundY: GROUND_MIN_Y,
+        maxGroundY: GROUND_MAX_Y,
+      };
+    }
+
+    const isLast = this.zoneIndex >= ZONES - 1;
+    const allLocksCleared = zone.locks.every((lock) => lock.cleared);
+    const nextLock = zone.locks.find((lock) => !lock.triggered);
+
+    if (!allLocksCleared && nextLock) {
+      return {
+        minX: zone.minX + ZONE_MARGIN,
+        maxX: Math.max(
+          zone.minX + ZONE_MARGIN + 120,
+          nextLock.triggerX + CAMERA_LOCK_LEAD,
+        ),
+        minGroundY: GROUND_MIN_Y,
+        maxGroundY: GROUND_MAX_Y,
+      };
+    }
+
+    const maxX = zone.cleared || allLocksCleared
+      ? isLast
+        ? zone.maxX
+        : zone.maxX + 80
+      : zone.maxX - ZONE_MARGIN;
+
+    return {
+      minX: zone.minX + ZONE_MARGIN,
+      maxX: Math.max(zone.minX + ZONE_MARGIN + 120, maxX),
+      minGroundY: GROUND_MIN_Y,
+      maxGroundY: GROUND_MAX_Y,
+    };
   }
 
   private readonly loop = (timestamp: number): void => {
@@ -192,13 +390,18 @@ export class GameEngine {
       return;
     }
 
-    this.player.update(dt, this.input, BOUNDS);
+    const bounds = this.activeBounds();
+    this.player.update(dt, this.input, bounds);
     this.handleActions();
     this.updateSustained();
-    this.updateEnemies(dt);
-    this.separateEnemies();
+    this.updateTacticalSlots();
+    this.updateEnemies(dt, bounds);
+    this.separateEnemies(bounds);
     this.enemies = this.enemies.filter((enemy) => !enemy.isRemovable);
     this.updateWave(dt);
+    this.updateZoneProgress();
+    this.updateChickens();
+    this.updateCamera(dt);
 
     if (this.player.isDead) {
       this.gameOver = true;
@@ -246,10 +449,50 @@ export class GameEngine {
     }
   }
 
-  private updateEnemies(dt: number): void {
-    for (const enemy of [this.dummy, ...this.enemies]) {
+  private updateTacticalSlots(): void {
+    if (this.player.isDead) {
+      return;
+    }
+
+    const living = this.enemies.filter(
+      (enemy) => enemy.health > 0 && !enemy.isBusyState && !enemy.frozen,
+    );
+
+    const slotHolders = living.filter((enemy) => enemy.frontAttacker);
+    let freeSlots = MAX_FRONT_ATTACKERS - slotHolders.length;
+
+    if (freeSlots <= 0) {
+      return;
+    }
+
+    const candidates = living
+      .filter(
+        (enemy) =>
+          enemy.state === "chase" &&
+          !enemy.frontAttacker &&
+          !enemy.frozen,
+      )
+      .sort(
+        (first, second) =>
+          Math.abs(first.position.x - this.player.position.x) -
+          Math.abs(second.position.x - this.player.position.x),
+      );
+
+    for (const enemy of candidates) {
+      if (freeSlots <= 0) {
+        break;
+      }
+
+      enemy.wantsAttack = true;
+      enemy.frontAttacker = true;
+      freeSlots -= 1;
+    }
+  }
+
+  private updateEnemies(dt: number, bounds: PlayfieldBounds): void {
+    for (const enemy of this.enemies) {
       const previousState = enemy.state;
-      const damage = enemy.update(dt, this.player.position, BOUNDS);
+      const damage = enemy.update(dt, this.player.position, bounds);
 
       if (previousState === "air" && enemy.state === "lying") {
         this.sound.playLand();
@@ -300,7 +543,7 @@ export class GameEngine {
       knockdown: true,
     };
 
-    for (const enemy of [this.dummy, ...this.enemies]) {
+    for (const enemy of this.enemies) {
       if (this.sustainedHits.has(enemy)) {
         continue;
       }
@@ -310,10 +553,12 @@ export class GameEngine {
         this.applyEnemyHit(enemy, spec);
       }
     }
+
+    this.resolvePropHits(spec);
   }
 
-  private separateEnemies(): void {
-    const actors: Enemy[] = [this.dummy, ...this.enemies];
+  private separateEnemies(bounds: PlayfieldBounds): void {
+    const actors: Enemy[] = this.enemies;
 
     for (let i = 0; i < actors.length; i += 1) {
       const first = actors[i];
@@ -329,6 +574,13 @@ export class GameEngine {
           continue;
         }
 
+        const firstImmobile = first.state === "attack";
+        const secondImmobile = second.state === "attack";
+
+        if (firstImmobile && secondImmobile) {
+          continue;
+        }
+
         const dx = second.position.x - first.position.x;
         const dy = second.position.groundY - first.position.groundY;
         const distance = Math.hypot(dx, dy);
@@ -340,31 +592,45 @@ export class GameEngine {
         const overlap = ENEMY_SEPARATION - distance;
         const nx = dx / distance;
         const ny = dy / distance;
-        const pushFirst = first.frozen ? 0 : second.frozen ? overlap : overlap / 2;
-        const pushSecond = second.frozen ? 0 : first.frozen ? overlap : overlap / 2;
+        const pushFirst = firstImmobile || first.frozen
+          ? 0
+          : second.frozen
+            ? overlap
+            : overlap / 2;
+        const pushSecond = secondImmobile || second.frozen
+          ? 0
+          : first.frozen
+            ? overlap
+            : overlap / 2;
 
         first.position.x -= nx * pushFirst;
         first.position.groundY -= ny * pushFirst;
         second.position.x += nx * pushSecond;
         second.position.groundY += ny * pushSecond;
 
-        first.position.x = clamp(first.position.x, BOUNDS.minX, BOUNDS.maxX);
+        first.position.x = clamp(first.position.x, bounds.minX, bounds.maxX);
         first.position.groundY = clamp(
           first.position.groundY,
-          BOUNDS.minGroundY,
-          BOUNDS.maxGroundY,
+          bounds.minGroundY,
+          bounds.maxGroundY,
         );
-        second.position.x = clamp(second.position.x, BOUNDS.minX, BOUNDS.maxX);
+        second.position.x = clamp(second.position.x, bounds.minX, bounds.maxX);
         second.position.groundY = clamp(
           second.position.groundY,
-          BOUNDS.minGroundY,
-          BOUNDS.maxGroundY,
+          bounds.minGroundY,
+          bounds.maxGroundY,
         );
       }
     }
   }
 
   private updateWave(dt: number): void {
+    const zone = this.activeZone();
+
+    if (!this.activeLock || !zone.waveActive || this.activeLock.cleared) {
+      return;
+    }
+
     if (this.enemies.length > 0) {
       return;
     }
@@ -377,24 +643,180 @@ export class GameEngine {
   }
 
   private spawnWave(): void {
+    const lock = this.activeLock;
+    // Emboscada dentro de la vista actual (o zona si no hay lock)
+    const arenaMin = lock ? this.camera.x : this.activeZone().minX + 200;
+    const arenaMax = lock ? this.camera.x + VIEW_W : this.activeZone().maxX - 200;
     this.waveNumber += 1;
     this.waveTimer = WAVE_PAUSE;
 
     const extraPairs = Math.min(2, Math.floor((this.waveNumber - 1) / 2));
+    const leftX = arenaMin + 120;
+    const rightX = arenaMax - 120;
+    const midY = 390;
 
-    this.enemies.push(new Enemy("basic", 130, 370));
-    this.enemies.push(new Enemy("fast", 830, 470));
+    this.enemies.push(new Enemy("basic", leftX, midY));
+    this.enemies.push(new Enemy("fast", rightX, 470));
 
     for (let index = 0; index < extraPairs; index += 1) {
-      this.enemies.push(new Enemy("basic", 110 + index * 50, 330));
-      this.enemies.push(new Enemy("fast", 850 - index * 50, 500));
+      this.enemies.push(
+        new Enemy("basic", leftX + index * 50, 410 + index * 20),
+      );
+      this.enemies.push(
+        new Enemy("fast", rightX - index * 50, 480 - index * 20),
+      );
     }
+
+    const living = this.enemies.filter(
+      (enemy) => enemy.health > 0 && enemy.state !== "lying",
+    );
+    living.forEach((enemy, index) => {
+      enemy.flankSide = index % 2 === 0 ? 1 : -1;
+    });
+  }
+
+  private updateZoneProgress(): void {
+    const zone = this.activeZone();
+
+    if (this.activeLock) {
+      if (
+        this.activeLock.triggered &&
+        !this.activeLock.cleared &&
+        this.enemies.length === 0 &&
+        this.waveNumber > 0
+      ) {
+        this.activeLock.cleared = true;
+        this.activeLock = null;
+        zone.waveActive = false;
+        this.enemies = [];
+        this.updateGoSignal();
+      }
+
+      return;
+    }
+
+    const nextLock = zone.locks.find((lock) => !lock.triggered);
+
+    if (nextLock && this.player.position.x >= nextLock.triggerX) {
+      this.triggerLock(zone, nextLock);
+      return;
+    }
+
+    const allLocksCleared = zone.locks.every((lock) => lock.cleared);
+
+    if (allLocksCleared) {
+      zone.cleared = true;
+      zone.waveActive = false;
+
+      if (
+        this.zoneIndex < ZONES - 1 &&
+        this.player.position.x >= zone.maxX
+      ) {
+        this.zoneIndex += 1;
+        this.player.position.x = Math.max(
+          this.player.position.x,
+          this.activeZone().minX + ZONE_MARGIN + 10,
+        );
+        this.enterZone(this.zoneIndex);
+        return;
+      }
+
+      this.updateGoSignal();
+    }
+  }
+
+  private triggerLock(zone: Zone, lock: CameraLock): void {
+    lock.triggered = true;
+    this.activeLock = lock;
+    zone.waveActive = true;
+    this.waveNumber = 0;
+    this.waveTimer = INITIAL_WAVE_DELAY;
+    // Sin teletransporte: la cámara se queda donde está; el arena
+    // de combate se deriva de la vista visible en activeBounds()/spawnWave().
+    this.goSignal.classList.add("is-hidden");
+  }
+
+  private updateGoSignal(): void {
+    const zone = this.activeZone();
+
+    if (this.activeLock) {
+      this.goSignal.classList.add("is-hidden");
+      return;
+    }
+
+    const hasPendingLocks = zone.locks.some((lock) => !lock.cleared);
+
+    if (hasPendingLocks || this.zoneIndex < ZONES - 1) {
+      this.goSignal.classList.remove("is-hidden");
+    } else {
+      this.goSignal.classList.add("is-hidden");
+    }
+  }
+
+  private updateChickens(): void {
+    const remaining: Chicken[] = [];
+
+    for (const chicken of this.chickens) {
+      if (chicken.collected) {
+        continue;
+      }
+
+      const dx = Math.abs(chicken.x - this.player.position.x);
+      const dy = Math.abs(chicken.groundY - this.player.position.groundY);
+
+      if (dx <= CHICKEN_PICKUP_DX && dy <= CHICKEN_PICKUP_DY) {
+        this.propsApi.collectChicken(chicken, this.player);
+        continue;
+      }
+
+      remaining.push(chicken);
+    }
+
+    this.chickens = remaining;
+  }
+
+  private updateCamera(dt: number): void {
+    const zone = this.activeZone();
+    const shakeActive = this.shakeTimer > 0;
+    const amplitude = shakeActive
+      ? SHAKE_AMPLITUDE * (this.shakeTimer / SHAKE_DURATION)
+      : 0;
+    const maxCameraX = Math.max(zone.minX, zone.maxX - VIEW_W);
+
+    if (this.activeLock) {
+      // Camera Lock suave: se clava en la posición actual (ya fijada
+      // al trigger) sin lerp forzado ni salto hacia lock.cameraX.
+      this.camera.x = clamp(this.camera.x, zone.minX, maxCameraX);
+    } else {
+      const target = this.player.position.x - VIEW_W / 2;
+
+      // Solo avanza a la derecha, a velocidad limitada (~320 px/s):
+      // al desbloquear (GO) el paneo es fluido, sin salto de un frame.
+      if (target > this.camera.x) {
+        const safeDt = Math.min(Math.max(dt, 0), CAMERA_PAN_MAX_DT);
+        const maxStep = CAMERA_PAN_SPEED * safeDt;
+        this.camera.x = Math.min(
+          this.camera.x + maxStep,
+          target,
+          maxCameraX,
+        );
+      }
+
+      this.camera.x = clamp(this.camera.x, zone.minX, maxCameraX);
+    }
+
+    this.camera.shakeOffsetX = shakeActive
+      ? (Math.random() * 2 - 1) * amplitude
+      : 0;
+    this.camera.shakeOffsetY = shakeActive
+      ? (Math.random() * 2 - 1) * amplitude
+      : 0;
   }
 
   private resolveAttack(spec: AttackSpec): boolean {
     let hitAny = false;
 
-    for (const enemy of [this.dummy, ...this.enemies]) {
+    for (const enemy of this.enemies) {
       const hit =
         spec.shape === "radial"
           ? this.radialHits(spec, enemy)
@@ -405,7 +827,83 @@ export class GameEngine {
       }
     }
 
+    if (this.resolvePropHits(spec)) {
+      hitAny = true;
+    }
+
     return hitAny;
+  }
+
+  private resolvePropHits(spec: AttackSpec): boolean {
+    if (spec.source !== "player") {
+      return false;
+    }
+
+    const zone = this.activeZone();
+    let brokeAny = false;
+
+    for (const prop of zone.props) {
+      if (prop.state !== "intact") {
+        continue;
+      }
+
+      if (!this.propHits(spec, prop)) {
+        continue;
+      }
+
+      const result = this.propsApi.hit(prop, spec);
+
+      if (result === "none") {
+        continue;
+      }
+
+      brokeAny = true;
+      this.sound.playBreak();
+      this.spawnSparks(
+        prop.x,
+        prop.groundY - prop.height / 2,
+        SPARK_COLORS_IMPACT,
+      );
+
+      this.chickens.push({
+        x: prop.x,
+        groundY: prop.groundY - 8,
+        collected: false,
+        frameIndex: 3,
+      });
+
+      if (result === "destroyed") {
+        prop.state = "destroyed";
+      }
+    }
+
+    zone.props = zone.props.filter((prop) => prop.state !== "destroyed");
+
+    return brokeAny;
+  }
+
+  private propHits(spec: AttackSpec, prop: Prop): boolean {
+    if (spec.shape === "radial") {
+      const centerX = spec.rect.x + spec.rect.width / 2;
+      const centerY = spec.rect.y + spec.rect.height / 2;
+      const radius = spec.rect.width / 2;
+      const dx = prop.x - centerX;
+      const dy = prop.groundY - centerY;
+      return Math.hypot(dx, dy) <= radius;
+    }
+
+    const halfWidth = prop.width / 2;
+    const propLeft = prop.x - halfWidth;
+    const propRight = prop.x + halfWidth;
+    const attackLeft = spec.rect.x;
+    const attackRight = spec.rect.x + spec.rect.width;
+    const horizontalOverlap =
+      propRight >= attackLeft && propLeft <= attackRight;
+    const depthAligned =
+      Math.abs(prop.groundY - this.player.position.groundY) <=
+      spec.depthTolerance;
+
+    return horizontalOverlap && depthAligned;
   }
 
   private applyEnemyHit(enemy: Enemy, spec: AttackSpec): boolean {
@@ -510,18 +1008,6 @@ export class GameEngine {
     this.sparks = this.sparks.filter((spark) => spark.life > 0);
   }
 
-  private drawSparks(): void {
-    const { ctx } = this;
-
-    for (const spark of this.sparks) {
-      ctx.globalAlpha = Math.max(0, spark.life / spark.maxLife);
-      ctx.fillStyle = spark.color;
-      ctx.fillRect(spark.x, spark.y, spark.size, spark.size);
-    }
-
-    ctx.globalAlpha = 1;
-  }
-
   private meleeHits(spec: AttackSpec, enemy: Enemy): boolean {
     const halfWidth = enemy.bodyWidth / 2;
     const enemyLeft = enemy.position.x - halfWidth;
@@ -593,24 +1079,31 @@ export class GameEngine {
   }
 
   private render(): void {
-    const { ctx } = this;
-    const width = this.canvas.width;
-    const height = this.canvas.height;
+    const frameCamera = {
+      x: this.camera.x,
+      shakeX: this.camera.shakeOffsetX,
+      shakeY: this.camera.shakeOffsetY,
+    };
 
-    ctx.clearRect(0, 0, width, height);
-    ctx.save();
+    this.renderer.beginFrame(frameCamera);
+    this.renderer.drawBackground(this.zoneIndex, this.activeZone().minX);
 
-    if (this.shakeTimer > 0) {
-      const amplitude = SHAKE_AMPLITUDE * (this.shakeTimer / SHAKE_DURATION);
-      ctx.translate(
-        (Math.random() * 2 - 1) * amplitude,
-        (Math.random() * 2 - 1) * amplitude,
-      );
+    const lamps = LAMPS[this.zoneIndex] ?? LAMPS[0] ?? [];
+    this.renderer.drawLights(lamps);
+
+    const zone = this.activeZone();
+
+    for (const prop of zone.props) {
+      this.pushProp(prop);
     }
 
-    this.drawBackground(width, height);
+    for (const chicken of this.chickens) {
+      if (!chicken.collected) {
+        this.pushChicken(chicken);
+      }
+    }
 
-    const actors: DrawableActor[] = [this.player, this.dummy, ...this.enemies];
+    const actors: DrawableActor[] = [this.player, ...this.enemies];
     actors.sort(
       (first, second) =>
         first.position.groundY - second.position.groundY ||
@@ -618,73 +1111,116 @@ export class GameEngine {
     );
 
     for (const actor of actors) {
-      this.drawShadow(actor);
-      this.drawActor(actor);
+      this.pushShadow(actor);
+      this.pushActor(actor);
     }
 
-    this.drawSparks();
-    ctx.restore();
+    for (const spark of this.sparks) {
+      this.renderer.push({
+        kind: "rect",
+        groundY: spark.y,
+        zBias: 1,
+        x: spark.x,
+        y: spark.y,
+        w: spark.size,
+        h: spark.size,
+        fill: spark.color,
+        alpha: Math.max(0, spark.life / spark.maxLife),
+        image: null,
+        rect: null,
+        flipX: false,
+        tint: null,
+        filter: null,
+      });
+    }
+
+    this.renderer.endFrame();
   }
 
-  private drawBackground(width: number, height: number): void {
-    const { ctx } = this;
+  private pushProp(prop: Prop): void {
+    const frame = this.propsApi.drawableFrame(prop);
 
-    ctx.fillStyle = "#101a2e";
-    ctx.fillRect(0, 0, width, HORIZON_Y);
-
-    ctx.fillStyle = "#16213a";
-
-    for (let index = 0; index < BUILDINGS.length; index += 1) {
-      const x = BUILDINGS[index] ?? 0;
-      const buildingHeight = 40 + (index % 4) * 22;
-      ctx.fillRect(x, HORIZON_Y - buildingHeight, 70, buildingHeight);
+    if (frame < 0) {
+      return;
     }
 
-    ctx.fillStyle = "#2b3446";
-    ctx.fillRect(0, HORIZON_Y, width, height - HORIZON_Y);
+    const rect = this.propsApi.propRect(prop);
+    const x = prop.x - prop.width / 2;
+    const y = prop.groundY - prop.height;
 
-    ctx.fillStyle = "#3b4658";
-    ctx.fillRect(0, HORIZON_Y, width, 12);
-
-    ctx.strokeStyle = "rgba(255, 255, 255, 0.06)";
-    ctx.lineWidth = 2;
-
-    for (let y = HORIZON_Y + 40; y < height; y += 48) {
-      ctx.beginPath();
-      ctx.moveTo(0, y);
-      ctx.lineTo(width, y);
-      ctx.stroke();
-    }
+    this.renderer.push({
+      kind: rect ? "sprite" : "rect",
+      groundY: prop.groundY,
+      zBias: 0,
+      x,
+      y,
+      w: prop.width,
+      h: prop.height,
+      fill: this.propsApi.fallbackColor(prop),
+      alpha: 1,
+      image: rect ? this.propsSheet?.image ?? null : null,
+      rect: rect ?? null,
+      flipX: false,
+      tint: null,
+      filter: null,
+    });
   }
 
-  private drawShadow(actor: DrawableActor): void {
-    const { ctx } = this;
+  private pushChicken(chicken: Chicken): void {
+    const rect = this.propsApi.chickenRect();
+    const height = 32;
+    const width = rect ? Math.max(24, (rect.sw / rect.sh) * height) : 28;
+    const x = chicken.x - width / 2;
+    const y = chicken.groundY - height;
+
+    this.renderer.push({
+      kind: rect ? "sprite" : "rect",
+      groundY: chicken.groundY,
+      zBias: 0,
+      x,
+      y,
+      w: width,
+      h: height,
+      fill: "#f5e6c8",
+      alpha: 1,
+      image: rect ? this.propsSheet?.image ?? null : null,
+      rect: rect ?? null,
+      flipX: false,
+      tint: null,
+      filter: null,
+    });
+  }
+
+  private pushShadow(actor: DrawableActor): void {
     const radiusX = actor.bodyWidth * 0.62;
 
-    ctx.beginPath();
-    ctx.ellipse(
-      actor.position.x,
-      actor.position.groundY,
-      radiusX,
-      10,
-      0,
-      0,
-      Math.PI * 2,
-    );
-    ctx.fillStyle = "rgba(0, 0, 0, 0.35)";
-    ctx.fill();
+    this.renderer.push({
+      kind: "ellipse",
+      groundY: actor.position.groundY,
+      zBias: -0.5,
+      x: actor.position.x - radiusX,
+      y: actor.position.groundY - 10,
+      w: radiusX * 2,
+      h: 20,
+      fill: "rgba(0, 0, 0, 0.35)",
+      alpha: 1,
+      image: null,
+      rect: null,
+      flipX: false,
+      tint: null,
+      filter: null,
+    });
   }
 
-  private drawActor(actor: DrawableActor): void {
+  private pushActor(actor: DrawableActor): void {
     if (actor instanceof Player) {
-      this.drawPlayer(actor);
+      this.pushPlayer(actor);
     } else {
-      this.drawEnemy(actor);
+      this.pushEnemy(actor);
     }
   }
 
-  private drawPlayer(player: Player): void {
-    const { ctx } = this;
+  private pushPlayer(player: Player): void {
     const bottomY = player.position.groundY - player.position.elevation;
     const set = this.spriteSet;
 
@@ -705,41 +1241,22 @@ export class GameEngine {
       const x = player.position.x - width / 2;
       const y = bottomY - height;
 
-      if (player.facing === "left") {
-        ctx.save();
-        ctx.translate(player.position.x, 0);
-        ctx.scale(-1, 1);
-        ctx.translate(-player.position.x, 0);
-        ctx.drawImage(
-          image,
-          rect.sx,
-          rect.sy,
-          rect.sw,
-          rect.sh,
-          x,
-          y,
-          width,
-          height,
-        );
-        ctx.restore();
-      } else {
-        ctx.drawImage(
-          image,
-          rect.sx,
-          rect.sy,
-          rect.sw,
-          rect.sh,
-          x,
-          y,
-          width,
-          height,
-        );
-      }
-
-      if (player.specialTimer > 0) {
-        ctx.fillStyle = "rgba(165, 180, 252, 0.4)";
-        ctx.fillRect(x, y, width, height);
-      }
+      this.renderer.push({
+        kind: "sprite",
+        groundY: player.position.groundY,
+        zBias: 0,
+        x,
+        y,
+        w: width,
+        h: height,
+        fill: null,
+        alpha: player.specialTimer > 0 ? 0.85 : 1,
+        image,
+        rect,
+        flipX: player.facing === "left",
+        tint: player.specialTimer > 0 ? 0xa5b4fc : null,
+        filter: null,
+      });
 
       return;
     }
@@ -749,22 +1266,27 @@ export class GameEngine {
     const x = player.position.x - width / 2;
     const y = bottomY - height;
 
-    ctx.fillStyle = player.specialTimer > 0 ? "#a5b4fc" : "#4da3ff";
-    ctx.fillRect(x, y, width, height);
-
-    ctx.fillStyle = "#2d6fd1";
-    ctx.fillRect(x, y, width, 18);
-
-    ctx.fillStyle = "#e8f4ff";
-    const eyeX = player.facing === "right" ? x + width - 14 : x + 8;
-    ctx.fillRect(eyeX, y + 6, 7, 6);
+    this.renderer.push({
+      kind: "rect",
+      groundY: player.position.groundY,
+      zBias: 0,
+      x,
+      y,
+      w: width,
+      h: height,
+      fill: player.specialTimer > 0 ? "#a5b4fc" : "#4da3ff",
+      alpha: 1,
+      image: null,
+      rect: null,
+      flipX: false,
+      tint: null,
+      filter: null,
+    });
   }
 
-  private drawEnemy(enemy: Enemy): void {
-    const { ctx } = this;
+  private pushEnemy(enemy: Enemy): void {
     const sprites = this.enemySprites;
     const bottomY = enemy.position.groundY - enemy.position.elevation;
-    const tint = enemy.tank ? 0.72 : 1;
 
     if (!sprites) {
       const width = enemy.bodyWidth;
@@ -775,85 +1297,80 @@ export class GameEngine {
       if (enemy.state === "lying") {
         const downWidth = width * 1.4;
         const downHeight = 24;
-        ctx.fillStyle = darken(
-          enemy.kind === "fast" ? "#b06a24" : "#9c3f3f",
-          tint,
-        );
-        ctx.fillRect(
-          enemy.position.x - downWidth / 2,
-          baseY - downHeight,
-          downWidth,
-          downHeight,
-        );
+        this.renderer.push({
+          kind: "rect",
+          groundY: enemy.position.groundY,
+          zBias: 0,
+          x: enemy.position.x - downWidth / 2,
+          y: baseY - downHeight,
+          w: downWidth,
+          h: downHeight,
+          fill: darken(
+            enemy.kind === "fast" ? "#b06a24" : "#9c3f3f",
+            enemy.tank ? 0.72 : 1,
+          ),
+          alpha: 1,
+          image: null,
+          rect: null,
+          flipX: false,
+          tint: null,
+          filter: null,
+        });
         return;
       }
 
       const y = baseY - height;
-      ctx.fillStyle = darken(
-        enemy.state === "stagger"
-          ? "#f7c873"
-          : enemy.kind === "fast"
-            ? "#f2a541"
-            : "#e05d5d",
-        tint,
-      );
-      ctx.fillRect(x, y, width, height);
-
-      ctx.fillStyle = darken(
-        enemy.kind === "fast" ? "#a86b18" : "#a33b3b",
-        tint,
-      );
-      ctx.fillRect(x, y, width, 16);
-
-      ctx.fillStyle = darken("#1b0d0d", tint);
-      const eyeX = enemy.facing === "right" ? x + width - 13 : x + 7;
-      ctx.fillRect(eyeX, y + 5, 6, 6);
+      this.renderer.push({
+        kind: "rect",
+        groundY: enemy.position.groundY,
+        zBias: 0,
+        x,
+        y,
+        w: width,
+        h: height,
+        fill: darken(
+          enemy.state === "stagger"
+            ? "#f7c873"
+            : enemy.kind === "fast"
+              ? "#f2a541"
+              : "#e05d5d",
+          enemy.tank ? 0.72 : 1,
+        ),
+        alpha: 1,
+        image: null,
+        rect: null,
+        flipX: false,
+        tint: null,
+        filter: null,
+      });
       return;
     }
 
     const frame = this.resolveEnemyFrame(enemy, sprites);
+    const rect = frame.rect;
     const scale = enemy.bodyHeight / sprites.refHeight;
-    const width = frame.rect.sw * scale;
-    const height = frame.rect.sh * scale;
+    const width = rect.sw * scale;
+    const height = rect.sh * scale;
+
     const x = enemy.position.x - width / 2;
     const y = bottomY - height;
 
-    if (enemy.tank) {
-      ctx.filter = "brightness(0.72)";
-    }
-
-    if (enemy.facing === "left") {
-      ctx.save();
-      ctx.translate(enemy.position.x, 0);
-      ctx.scale(-1, 1);
-      ctx.translate(-enemy.position.x, 0);
-      ctx.drawImage(
-        frame.image,
-        frame.rect.sx,
-        frame.rect.sy,
-        frame.rect.sw,
-        frame.rect.sh,
-        x,
-        y,
-        width,
-        height,
-      );
-      ctx.restore();
-    } else {
-      ctx.drawImage(
-        frame.image,
-        frame.rect.sx,
-        frame.rect.sy,
-        frame.rect.sw,
-        frame.rect.sh,
-        x,
-        y,
-        width,
-        height,
-      );
-    }
-
-    ctx.filter = "none";
+    this.renderer.push({
+      kind: "sprite",
+      groundY: enemy.position.groundY,
+      zBias: 0,
+      x,
+      y,
+      w: width,
+      h: height,
+      fill: null,
+      alpha: 1,
+      image: frame.image,
+      rect: frame.rect,
+      flipX: enemy.facing === "left",
+      tint: enemy.tank ? 0xb8b8b8 : null,
+      filter: null,
+    });
   }
 
   private resolveEnemyFrame(

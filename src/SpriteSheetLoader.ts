@@ -3,11 +3,12 @@ import type {
   EnemySprites,
   PlayerPose,
   PoseRect,
+  PropsSheet,
   SpriteFrame,
   SpriteSet,
 } from "./types";
 
-const TARGET_HEIGHT = 74;
+const TARGET_HEIGHT = 120;
 
 const SHEET1_POSES: readonly PlayerPose[] = [
   "idle",
@@ -47,6 +48,11 @@ export interface LoadedAnimationSheet {
   frames: PoseRect[];
 }
 
+interface CellSearchOverride {
+  leftShift?: number;
+  minY?: number;
+}
+
 export function imageForPose(
   set: SpriteSet,
   pose: PlayerPose,
@@ -60,6 +66,215 @@ export function frameIndexAt(
   frameCount: number,
 ): number {
   return Math.floor(timeMs / frameMs) % frameCount;
+}
+
+/**
+ * Partición en islas horizontales a partir de ocupación de columna.
+ * - Une columnas contiguas con alfa > 0 separadas por columnas vacías.
+ * - Descarta ruido (islas de < 5 px de ancho).
+ * - Si hay menos islas que `expectedCount`, parte la más ancha en su
+ *   mejor valle (salto de silueta + dip de ocupación).
+ * - Si hay más, fusiona el par adyacente con menor coste.
+ * Devuelve pares [x0, x1] inclusivos o null si no se puede planificar.
+ */
+export function planHorizontalIslands(
+  counts: readonly number[],
+  tops: readonly number[],
+  expectedCount: number,
+): [number, number][] | null {
+  if (expectedCount <= 0 || counts.length === 0) {
+    return null;
+  }
+
+  const width = counts.length;
+  let runs: [number, number][] = [];
+  let start = -1;
+
+  for (let x = 0; x <= width; x += 1) {
+    const occupied = x < width && (counts[x] ?? 0) > 0;
+
+    if (occupied && start < 0) {
+      start = x;
+    }
+
+    if (!occupied && start >= 0) {
+      runs.push([start, x - 1]);
+      start = -1;
+    }
+  }
+
+  runs = runs.filter(([first, last]) => last - first + 1 >= 5);
+
+  const smooth = smoothSeries(counts, 41);
+
+  while (runs.length < expectedCount) {
+    let widestIndex = -1;
+    let widestWidth = -1;
+
+    for (let index = 0; index < runs.length; index += 1) {
+      const run = runs[index];
+      const runWidth = run ? run[1] - run[0] + 1 : 0;
+
+      if (runWidth > widestWidth) {
+        widestWidth = runWidth;
+        widestIndex = index;
+      }
+    }
+
+    if (widestIndex < 0) {
+      return null;
+    }
+
+    const widest = runs[widestIndex];
+
+    if (!widest || widestWidth < 4) {
+      return null;
+    }
+
+    const splitAt = pickValleyColumn(counts, tops, smooth, widest[0], widest[1]);
+
+    if (
+      splitAt === null ||
+      splitAt <= widest[0] ||
+      splitAt > widest[1] ||
+      splitAt - widest[0] < 5 ||
+      widest[1] - splitAt + 1 < 5
+    ) {
+      return null;
+    }
+
+    runs[widestIndex] = [widest[0], splitAt - 1];
+    runs.push([splitAt, widest[1]]);
+    runs.sort((first, second) => first[0] - second[0]);
+  }
+
+  while (runs.length > expectedCount) {
+    let mergeIndex = -1;
+    let mergeCost = Infinity;
+
+    for (let index = 0; index + 1 < runs.length; index += 1) {
+      const left = runs[index];
+      const right = runs[index + 1];
+
+      if (!left || !right) {
+        continue;
+      }
+
+      const gap = right[0] - left[1] - 1;
+      const leftWidth = left[1] - left[0] + 1;
+      const rightWidth = right[1] - right[0] + 1;
+      const cost = gap * 10 + Math.min(leftWidth, rightWidth);
+
+      if (cost < mergeCost) {
+        mergeCost = cost;
+        mergeIndex = index;
+      }
+    }
+
+    if (mergeIndex < 0) {
+      return null;
+    }
+
+    const left = runs[mergeIndex];
+    const right = runs[mergeIndex + 1];
+
+    if (!left || !right) {
+      return null;
+    }
+
+    runs[mergeIndex] = [left[0], right[1]];
+    runs.splice(mergeIndex + 1, 1);
+  }
+
+  if (runs.length !== expectedCount) {
+    return null;
+  }
+
+  return runs;
+}
+
+function smoothSeries(values: readonly number[], window: number): number[] {
+  const half = Math.floor(window / 2);
+  const smoothed: number[] = [];
+
+  for (let index = 0; index < values.length; index += 1) {
+    const from = Math.max(0, index - half);
+    const to = Math.min(values.length, index + half + 1);
+    let sum = 0;
+
+    for (let cursor = from; cursor < to; cursor += 1) {
+      sum += values[cursor] ?? 0;
+    }
+
+    smoothed.push(sum / Math.max(1, to - from));
+  }
+
+  return smoothed;
+}
+
+function pickValleyColumn(
+  _counts: readonly number[],
+  tops: readonly number[],
+  smooth: readonly number[],
+  start: number,
+  end: number,
+): number | null {
+  const runWidth = end - start + 1;
+
+  if (runWidth < 4) {
+    return null;
+  }
+
+  const from = start + Math.max(1, Math.floor(runWidth * 0.2));
+  const to = end - Math.max(1, Math.floor(runWidth * 0.2));
+
+  if (from > to) {
+    return null;
+  }
+
+  let best = -1;
+  let bestScore = -Infinity;
+
+  for (let column = from; column <= to; column += 1) {
+    const leftTop = averageTop(tops, column - 20, column - 5);
+    const rightTop = averageTop(tops, column + 5, column + 20);
+    const topJump =
+      leftTop >= 0 && rightTop >= 0 ? Math.abs(rightTop - leftTop) : 0;
+    const leftSmooth = smooth[Math.max(0, column - 25)] ?? 0;
+    const rightSmooth =
+      smooth[Math.min(smooth.length - 1, column + 25)] ?? 0;
+    const dip = (leftSmooth + rightSmooth) / 2 - (smooth[column] ?? 0);
+    const score = topJump + dip * 2;
+
+    if (score > bestScore) {
+      bestScore = score;
+      best = column;
+    }
+  }
+
+  return best >= 0 ? best : null;
+}
+
+function averageTop(
+  tops: readonly number[],
+  from: number,
+  to: number,
+): number {
+  const low = Math.max(0, from);
+  const high = Math.min(tops.length - 1, to);
+  let sum = 0;
+  let count = 0;
+
+  for (let column = low; column <= high; column += 1) {
+    const top = tops[column] ?? -1;
+
+    if (top >= 0) {
+      sum += top;
+      count += 1;
+    }
+  }
+
+  return count > 0 ? sum / count : -1;
 }
 
 export class SpriteSheetLoader {
@@ -80,7 +295,93 @@ export class SpriteSheetLoader {
   }
 
   static loadEnemyKnockdown(): Promise<LoadedAnimationSheet | null> {
-    return this.loadAnimationSheet("/sprites/enemy1_knockdown.png", 5, 1);
+    return this.loadAnimationSheet("/sprites/enemy1_knockdown.png", 5, 1, {
+      3: { leftShift: 90, minY: 851 },
+    });
+  }
+
+  static loadStreetBg(): Promise<HTMLImageElement | null> {
+    return this.loadImage("/sprites/bg_street.png");
+  }
+
+  static async loadZoneBackgrounds(): Promise<(HTMLImageElement | null)[]> {
+    const paths = [
+      "/sprites/bg_street.png",
+      "/sprites/bg_subway.png",
+      "/sprites/bg_boss.png",
+    ];
+    const images = await Promise.all(paths.map((path) => this.loadImage(path)));
+    const fallback = images[0] && images[0].naturalWidth > 0 ? images[0] : null;
+
+    return images.map((image) => {
+      if (image && image.naturalWidth > 0 && image.naturalHeight > 0) {
+        return image;
+      }
+
+      return fallback;
+    });
+  }
+
+  static createZoneTextures(
+    result: PromiseSettledResult<(HTMLImageElement | null)[]>,
+  ): (HTMLImageElement | null)[] {
+    if (result.status !== "fulfilled") {
+      return [null, null, null];
+    }
+
+    const images = result.value;
+    const fallback =
+      images[0] && images[0].naturalWidth > 0 ? images[0] : null;
+
+    return [0, 1, 2].map((index) => {
+      const image = images[index];
+
+      if (image && image.naturalWidth > 0 && image.naturalHeight > 0) {
+        return image;
+      }
+
+      return fallback;
+    });
+  }
+
+  static loadPropsSheet(): Promise<LoadedAnimationSheet | null> {
+    return this.loadAnimationSheet("/sprites/props.png", 4, 1);
+  }
+
+  static createStreetTexture(
+    result: PromiseSettledResult<HTMLImageElement | null>,
+  ): HTMLImageElement | null {
+    if (result.status !== "fulfilled") {
+      return null;
+    }
+
+    const image = result.value;
+
+    if (!image || image.naturalWidth <= 0 || image.naturalHeight <= 0) {
+      return null;
+    }
+
+    return image;
+  }
+
+  static createPropsSheet(
+    result: PromiseSettledResult<LoadedAnimationSheet | null>,
+  ): PropsSheet | null {
+    if (result.status !== "fulfilled") {
+      return null;
+    }
+
+    const sheet = result.value;
+
+    if (!sheet || sheet.frames.length !== 4) {
+      return null;
+    }
+
+    if (!sheet.frames.every((rect) => rect.sw > 0 && rect.sh > 0)) {
+      return null;
+    }
+
+    return { image: sheet.image, rects: sheet.frames };
   }
 
   static createEnemySprites(
@@ -318,6 +619,7 @@ export class SpriteSheetLoader {
     path: string,
     columns: number,
     rows: number,
+    cellOverrides?: Partial<Record<number, CellSearchOverride>>,
   ): Promise<LoadedAnimationSheet | null> {
     try {
       const image = await this.loadImage(path);
@@ -326,7 +628,13 @@ export class SpriteSheetLoader {
         return null;
       }
 
-      const frames = this.scanCells(image, columns, rows, columns * rows);
+      const frames = this.scanCells(
+        image,
+        columns,
+        rows,
+        columns * rows,
+        cellOverrides,
+      );
 
       if (!frames) {
         return null;
@@ -380,6 +688,7 @@ export class SpriteSheetLoader {
     columns: number,
     rows: number,
     count: number,
+    cellRightExtensions?: Partial<Record<number, number>>,
   ): PoseRect[] | null {
     const canvas = document.createElement("canvas");
     canvas.width = image.naturalWidth;
@@ -399,7 +708,11 @@ export class SpriteSheetLoader {
       const column = index % columns;
       const row = Math.floor(index / columns);
       const x0 = Math.round((column * canvas.width) / columns);
-      const x1 = Math.round(((column + 1) * canvas.width) / columns);
+      const extraRight = cellRightExtensions?.[index] ?? 0;
+      const x1 = Math.min(
+        canvas.width,
+        Math.round(((column + 1) * canvas.width) / columns) + extraRight,
+      );
       const y0 = Math.round((row * canvas.height) / rows);
       const y1 = Math.round(((row + 1) * canvas.height) / rows);
       const rect = this.scanAlphaBox(
