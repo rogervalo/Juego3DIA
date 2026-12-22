@@ -683,38 +683,45 @@ export class SpriteSheetLoader {
     return rects;
   }
 
-  private static scanCells(
-    image: HTMLImageElement,
-    columns: number,
-    rows: number,
-    count: number,
-    cellRightExtensions?: Partial<Record<number, number>>,
-  ): PoseRect[] | null {
-    const canvas = document.createElement("canvas");
-    canvas.width = image.naturalWidth;
-    canvas.height = image.naturalHeight;
+    private static scanCells(
+      image: HTMLImageElement,
+      columns: number,
+      rows: number,
+      count: number,
+      cellOverrides?: Partial<Record<number, CellSearchOverride>>,
+    ): PoseRect[] | null {
+      const canvas = document.createElement("canvas");
+      canvas.width = image.naturalWidth;
+      canvas.height = image.naturalHeight;
 
-    const context = canvas.getContext("2d", { willReadFrequently: true });
+      const context = canvas.getContext("2d", { willReadFrequently: true });
 
-    if (!context) {
-      return null;
-    }
+      if (!context) {
+        return null;
+      }
 
-    context.drawImage(image, 0, 0);
+      context.drawImage(image, 0, 0);
 
-    const cells: PoseRect[] = [];
+      const cells: PoseRect[] = [];
 
-    for (let index = 0; index < count; index += 1) {
-      const column = index % columns;
-      const row = Math.floor(index / columns);
-      const x0 = Math.round((column * canvas.width) / columns);
-      const extraRight = cellRightExtensions?.[index] ?? 0;
-      const x1 = Math.min(
-        canvas.width,
-        Math.round(((column + 1) * canvas.width) / columns) + extraRight,
-      );
-      const y0 = Math.round((row * canvas.height) / rows);
-      const y1 = Math.round(((row + 1) * canvas.height) / rows);
+      for (let index = 0; index < count; index += 1) {
+        const column = index % columns;
+        const row = Math.floor(index / columns);
+        const override = cellOverrides?.[index];
+        const x0 = Math.max(
+          0,
+          Math.round((column * canvas.width) / columns) - (override?.leftShift ?? 0),
+        );
+        const x1 = Math.min(
+          canvas.width,
+          Math.round(((column + 1) * canvas.width) / columns),
+        );
+        const y0 = Math.max(
+          Math.round((row * canvas.height) / rows),
+          override?.minY ?? 0,
+        );
+        const y1 = Math.round(((row + 1) * canvas.height) / rows);
+
       const rect = this.scanAlphaBox(
         context,
         x0,
