@@ -1,5 +1,5 @@
 import { Enemy } from "./Enemy";
-import { MELEE_DEPTH_TOLERANCE, Player } from "./Player";
+import { COMBO_WINDOW, MELEE_DEPTH_TOLERANCE, Player } from "./Player";
 import { Props } from "./Props";
 import type { Renderer } from "./Renderer";
 import { frameIndexAt, imageForPose } from "./SpriteSheetLoader";
@@ -10,6 +10,7 @@ import type {
   Camera,
   CameraLock,
   Chicken,
+  EnemyKind,
   EnemySprites,
   PlayfieldBounds,
   PoseRect,
@@ -45,8 +46,14 @@ const PLAYER_START_Y = 430;
 const WAVE_PAUSE = 1.2;
 const INITIAL_WAVE_DELAY = 0.8;
 const ENEMY_SEPARATION = 68;
-const SUSTAINED_DAMAGE = 10;
+/** Daño de patada aérea y empuje sostenidos: -40 % respecto a 10. */
+export const SUSTAINED_DAMAGE = 6;
 const SUSTAINED_DASH_KNOCKBACK_SCALE = 1.5;
+/** Sub-oleadas consecutivas por Camera Lock (3, 4 y 3 enemigos). */
+export const SUB_WAVE_SIZES = [3, 4, 3] as const;
+/** Carriles de profundidad (Y) alternos para las entradas laterales. */
+const SPAWN_LANES = [398, 452, 498, 424] as const;
+const HIT_COUNTER_FINISH_HITS = 7;
 const CHICKEN_PICKUP_DX = 28;
 const CHICKEN_PICKUP_DY = 24;
 const CAMERA_LOCK_LEAD = 40;
@@ -132,6 +139,7 @@ export class GameEngine {
   private readonly muteIndicator: HTMLElement;
   private readonly overlay: HTMLElement;
   private readonly goSignal: HTMLElement;
+  private readonly hitCounter: HTMLElement;
   private readonly keyCaps: KeyCap[];
 
   private player = new Player(PLAYER_START_X, PLAYER_START_Y);
@@ -154,6 +162,9 @@ export class GameEngine {
   private lastTime = 0;
   private lastHealthPercent = -1;
   private lastEnemyHealthPercent = -1;
+  private comboHitCount = 0;
+  private comboHitWindow = 0;
+  private lastHitCounterText = "";
 
   constructor(
     _canvas: HTMLCanvasElement,
@@ -177,6 +188,7 @@ export class GameEngine {
     this.muteIndicator = this.requireElement("#mute-indicator");
     this.overlay = this.requireElement("#game-over");
     this.goSignal = this.requireElement("#go-signal");
+    this.hitCounter = this.requireElement("#hit-counter");
     this.keyCaps = Array.from(
       document.querySelectorAll<HTMLElement>("[data-keys]"),
     ).map((element) => ({
@@ -210,6 +222,12 @@ export class GameEngine {
     this.lastHealthPercent = -1;
     this.hudEnemy = null;
     this.lastEnemyHealthPercent = -1;
+    this.comboHitCount = 0;
+    this.comboHitWindow = 0;
+    this.lastHitCounterText = "";
+    this.hitCounter.classList.add("is-hidden");
+    this.hitCounter.classList.remove("is-pop", "is-finish");
+    this.hitCounter.textContent = "";
     this.sparks = [];
     this.hitStopTimer = 0;
     this.shakeTimer = 0;
@@ -404,6 +422,7 @@ export class GameEngine {
     this.updateZoneProgress();
     this.updateChickens();
     this.updateCamera(dt);
+    this.updateComboCounter(dt);
 
     if (this.player.isDead) {
       this.gameOver = true;
@@ -412,6 +431,20 @@ export class GameEngine {
     }
 
     this.updateHud();
+  }
+
+  /** Ventana del contador "X HITS!": cadencia de golpes sin recibir daño. */
+  private updateComboCounter(dt: number): void {
+    this.comboHitWindow = Math.max(0, this.comboHitWindow - dt);
+
+    if (this.comboHitWindow === 0) {
+      this.comboHitCount = 0;
+    }
+  }
+
+  private resetComboCounter(): void {
+    this.comboHitCount = 0;
+    this.comboHitWindow = 0;
   }
 
   private handleActions(): void {
@@ -494,7 +527,12 @@ export class GameEngine {
   private updateEnemies(dt: number, bounds: PlayfieldBounds): void {
     for (const enemy of this.enemies) {
       const previousState = enemy.state;
-      const damage = enemy.update(dt, this.player.position, bounds);
+      const damage = enemy.update(
+        dt,
+        this.player.position,
+        bounds,
+        this.player.facing,
+      );
 
       if (previousState === "air" && enemy.state === "lying") {
         this.sound.playLand();
@@ -514,6 +552,8 @@ export class GameEngine {
           );
           this.sound.playBlock();
         } else {
+          // Recibir un golpe limpio corta el contador de combo.
+          this.resetComboCounter();
           this.sound.playPlayerHurt();
         }
       }
@@ -633,6 +673,11 @@ export class GameEngine {
       return;
     }
 
+    // Todas las sub-oleadas del bloqueo ya fueron generadas.
+    if (this.waveNumber >= SUB_WAVE_SIZES.length) {
+      return;
+    }
+
     if (this.enemies.length > 0) {
       return;
     }
@@ -652,21 +697,22 @@ export class GameEngine {
     this.waveNumber += 1;
     this.waveTimer = WAVE_PAUSE;
 
-    const extraPairs = Math.min(2, Math.floor((this.waveNumber - 1) / 2));
+    const size =
+      SUB_WAVE_SIZES[Math.min(this.waveNumber - 1, SUB_WAVE_SIZES.length - 1)] ??
+      3;
     const leftX = arenaMin + 120;
     const rightX = arenaMax - 120;
-    const midY = 390;
+    // Sub-oleadas 2 y 3 añaden un tanque a la mezcla.
+    const tankIndex = this.waveNumber >= 2 ? size - 1 : -1;
 
-    this.enemies.push(new Enemy("basic", leftX, midY));
-    this.enemies.push(new Enemy("fast", rightX, 470));
+    for (let index = 0; index < size; index += 1) {
+      const fromLeft = index % 2 === 0;
+      const kind: EnemyKind = fromLeft ? "basic" : "fast";
+      const jitter = Math.floor(index / 2) * 46;
+      const x = fromLeft ? leftX + jitter : rightX - jitter;
+      const groundY = SPAWN_LANES[index % SPAWN_LANES.length] ?? 440;
 
-    for (let index = 0; index < extraPairs; index += 1) {
-      this.enemies.push(
-        new Enemy("basic", leftX + index * 50, 410 + index * 20),
-      );
-      this.enemies.push(
-        new Enemy("fast", rightX - index * 50, 480 - index * 20),
-      );
+      this.enemies.push(new Enemy(kind, x, groundY, false, index === tankIndex));
     }
 
     const living = this.enemies.filter(
@@ -685,7 +731,7 @@ export class GameEngine {
         this.activeLock.triggered &&
         !this.activeLock.cleared &&
         this.enemies.length === 0 &&
-        this.waveNumber > 0
+        this.waveNumber >= SUB_WAVE_SIZES.length
       ) {
         this.activeLock.cleared = true;
         this.activeLock = null;
@@ -909,6 +955,28 @@ export class GameEngine {
   }
 
   private applyEnemyHit(enemy: Enemy, spec: AttackSpec): boolean {
+    if (spec.source === "player") {
+      // Remates, patada aérea y especial rompen el bloqueo frontal.
+      const guarded = enemy.tryBlockFrontal(
+        this.player.position.x,
+        spec.knockdown === true,
+      );
+
+      if (guarded) {
+        this.spawnSparks(
+          enemy.position.x,
+          enemy.position.groundY - enemy.bodyHeight / 2,
+          SPARK_COLORS_BLOCK,
+        );
+        this.sound.playBlock();
+        this.hitStopTimer = Math.max(
+          this.hitStopTimer,
+          HIT_STOP_DURATION * 0.6,
+        );
+        return false;
+      }
+    }
+
     const applied = enemy.receiveHit(
       spec.damage,
       this.player.position.x,
@@ -919,6 +987,11 @@ export class GameEngine {
 
     if (!applied) {
       return false;
+    }
+
+    if (spec.source === "player") {
+      this.comboHitCount += 1;
+      this.comboHitWindow = COMBO_WINDOW;
     }
 
     this.hudEnemy = enemy;
@@ -1064,6 +1137,7 @@ export class GameEngine {
       }
     }
 
+    this.updateHitCounterHud();
     this.syncMuteBadge();
 
     for (const keyCap of this.keyCaps) {
@@ -1074,6 +1148,41 @@ export class GameEngine {
         keyCap.element.classList.toggle("is-held", held);
       }
     }
+  }
+
+  /** Contador dinámico "X HITS!" (y "FINISH" al cerrar la cadena de 7). */
+  private updateHitCounterHud(): void {
+    if (this.comboHitCount < 2) {
+      if (this.lastHitCounterText !== "") {
+        this.lastHitCounterText = "";
+        this.hitCounter.textContent = "";
+        this.hitCounter.classList.add("is-hidden");
+        this.hitCounter.classList.remove("is-pop", "is-finish");
+      }
+
+      return;
+    }
+
+    const finish = this.comboHitCount >= HIT_COUNTER_FINISH_HITS;
+    const text = finish
+      ? `${this.comboHitCount} HITS! FINISH`
+      : `${this.comboHitCount} HITS!`;
+
+    if (text === this.lastHitCounterText) {
+      return;
+    }
+
+    this.lastHitCounterText = text;
+    this.hitCounter.textContent = text;
+    this.hitCounter.classList.remove("is-hidden", "is-pop", "is-finish");
+
+    if (finish) {
+      this.hitCounter.classList.add("is-finish");
+    }
+
+    // Reinicia la animación de pop en cada golpe nuevo del combo.
+    void this.hitCounter.offsetWidth;
+    this.hitCounter.classList.add("is-pop");
   }
 
   private syncMuteBadge(): void {

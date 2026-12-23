@@ -64,19 +64,19 @@ describe("combo terrestre de 7 golpes", () => {
     expect(player.pose).toBe("punch1");
   });
 
-  it("los pasos 1-6 hacen 10 de daño con knockbackScale 1", () => {
+  it("los pasos 1-6 hacen 6 de daño con knockbackScale 1 (-40 %)", () => {
     const player = createPlayer();
 
     for (let step = 0; step < 6; step += 1) {
       const spec = player.punch();
 
-      expect(spec?.damage).toBe(10);
+      expect(spec?.damage).toBe(6);
       expect(spec?.knockbackScale).toBe(1);
       player.hitConfirmed = true;
     }
   });
 
-  it("el finisher hace 20 de daño con knockbackScale 2", () => {
+  it("el finisher hace 12 de daño con knockbackScale 2 (-40 %)", () => {
     const player = createPlayer();
 
     for (let step = 0; step < 6; step += 1) {
@@ -86,7 +86,7 @@ describe("combo terrestre de 7 golpes", () => {
 
     const finisher = player.punch();
 
-    expect(finisher?.damage).toBe(20);
+    expect(finisher?.damage).toBe(12);
     expect(finisher?.knockbackScale).toBe(2);
     expect(player.comboStep).toBe(7);
     expect(player.pose).toBe("finisher");

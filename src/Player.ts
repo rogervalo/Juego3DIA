@@ -17,12 +17,17 @@ const RUN_SPEED_MULTIPLIER = 1.8;
 const SPEED_DEPTH = 150;
 const GRAVITY = 1700;
 const JUMP_VELOCITY = 620;
-const COMBO_WINDOW = 0.7;
+export const COMBO_WINDOW = 0.7;
 const ATTACK_DURATION = 0.18;
 const SPECIAL_DURATION = 0.45;
 const SPECIAL_COST_RATIO = 0.05;
 const SPECIAL_RADIUS = 92;
-const SPECIAL_DAMAGE = 20;
+/** Daño del especial: -40 % respecto al valor original (20). */
+const SPECIAL_DAMAGE = 12;
+/** Daño de los golpes 1-6: -40 % respecto al valor original (10). */
+const LIGHT_DAMAGE = 6;
+/** Daño del remate (paso 7): -40 % respecto al valor original (20). */
+const FINISHER_DAMAGE = 12;
 const MELEE_WIDTH = 64;
 const MELEE_HEIGHT = 56;
 export const MELEE_DEPTH_TOLERANCE = 42;
@@ -226,7 +231,7 @@ export class Player {
       source: "player",
       shape: "melee",
       rect: this.frontRect(),
-      damage: finisher ? 20 : 10,
+      damage: finisher ? FINISHER_DAMAGE : LIGHT_DAMAGE,
       depthTolerance: MELEE_DEPTH_TOLERANCE,
       knockbackScale: finisher ? 2 : 1,
       knockdown: finisher,

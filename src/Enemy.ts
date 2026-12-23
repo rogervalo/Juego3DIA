@@ -17,10 +17,10 @@ interface EnemyTuning {
   bodyHeight: number;
 }
 
-const ATTACK_WINDUP = 0.32;
+const ATTACK_WINDUP = 0.22;
 const HESITATION_MIN = 0.35;
-const HESITATION_MAX = 0.65;
-const POST_COMBO_RETREAT = 0.45;
+const HESITATION_MAX = 0.52;
+const POST_COMBO_RETREAT = 0.32;
 const STAGGER_DURATION = 0.25;
 const LYING_DURATION = 1.5;
 const GETTING_UP_DURATION = 0.4;
@@ -31,14 +31,25 @@ const KNOCKBACK_MAX_SPEED = 200;
 const KNOCKBACK_MAX_TRAVEL = 140;
 export const FLANK_OFFSET_X = 90;
 const FLANK_DEPTH_OFFSET = 30;
+/** Probabilidad de bloqueo frontal de enemigos estándar/tanque (20-25 %). */
+const BLOCK_CHANCE = 0.22;
+/** Golpes frontales seguidos mínimos antes de poder bloquear. */
+const BLOCK_CHAIN_MIN = 2;
+/** Segundos sin presión frontal tras los que se olvida la cadena. */
+const BLOCK_CHAIN_WINDOW = 1.2;
+/** Cadencia del rodeo: cambio de carril / búsqueda de la espalda. */
+const ORBIT_INTERVAL_MIN = 0.6;
+const ORBIT_INTERVAL_MAX = 1.1;
+/** Probabilidad de cruzar al otro lado cuando Mario mira hacia el enemigo. */
+const ORBIT_FLANK_FLIP_CHANCE = 0.6;
 
 const TUNING: Record<EnemyKind, EnemyTuning> = {
   basic: {
     speed: 64,
     maxHealth: 60,
     attackRange: 94,
-    attackDamage: 8,
-    attackCooldown: 1.25,
+    attackDamage: 11,
+    attackCooldown: 1.0,
     knockbackSpeed: 170,
     bodyWidth: 70,
     bodyHeight: 120,
@@ -47,8 +58,8 @@ const TUNING: Record<EnemyKind, EnemyTuning> = {
     speed: 128,
     maxHealth: 42,
     attackRange: 85,
-    attackDamage: 6,
-    attackCooldown: 0.9,
+    attackDamage: 8,
+    attackCooldown: 0.75,
     knockbackSpeed: 230,
     bodyWidth: 62,
     bodyHeight: 122,
@@ -87,6 +98,12 @@ export class Enemy {
   private attackLanded = false;
   private hSpeed = 0;
   private postRecoverTimer = 0;
+  private orbitTimer = 0;
+  private orbitDepth: number =
+    Math.random() < 0.5 ? -FLANK_DEPTH_OFFSET : FLANK_DEPTH_OFFSET;
+  private frontalPressure = 0;
+  private pressureSide: 1 | -1 = 1;
+  private pressureTimer = 0;
 
   constructor(
     kind: EnemyKind,
@@ -112,6 +129,9 @@ export class Enemy {
     this.knockbackSpeed = tuning.knockbackSpeed;
     this.position = { x, groundY, elevation: 0, vy: 0 };
     this.frozen = frozen;
+    this.orbitTimer =
+      ORBIT_INTERVAL_MIN +
+      Math.random() * (ORBIT_INTERVAL_MAX - ORBIT_INTERVAL_MIN);
   }
 
   static createDummy(x: number, groundY: number): Enemy {
@@ -142,14 +162,27 @@ export class Enemy {
     dt: number,
     target: ActorPosition,
     bounds: PlayfieldBounds,
+    targetFacing?: Facing,
   ): number {
     let damageToPlayer = 0;
 
     this.attackCooldown = Math.max(0, this.attackCooldown - dt);
+    this.orbitTimer -= dt;
+    this.pressureTimer = Math.max(0, this.pressureTimer - dt);
+
+    if (this.pressureTimer === 0) {
+      this.frontalPressure = 0;
+    }
 
     const facingDx = target.x - this.position.x;
+    // La dirección queda congelada en aire, tirado y levantándose: el
+    // enemigo derribado nunca se voltea en el piso aunque Mario cruce.
+    const canTurn =
+      this.state !== "air" &&
+      this.state !== "lying" &&
+      this.state !== "gettingUp";
 
-    if (facingDx !== 0) {
+    if (canTurn && facingDx !== 0) {
       this.facing = facingDx < 0 ? "left" : "right";
     }
 
@@ -221,18 +254,47 @@ export class Enemy {
           break;
         }
 
+        // Rodeo activo de los enemigos en espera: cambian de carril (Y) y,
+        // cuando Mario mira hacia ellos, cruzan al otro lado buscando su
+        // espalda en lugar de quedarse estáticos esperando turno.
+        if (this.orbitTimer <= 0) {
+          this.orbitTimer =
+            ORBIT_INTERVAL_MIN +
+            Math.random() * (ORBIT_INTERVAL_MAX - ORBIT_INTERVAL_MIN);
+          this.orbitDepth =
+            this.orbitDepth > 0 ? -FLANK_DEPTH_OFFSET : FLANK_DEPTH_OFFSET;
+
+          if (targetFacing) {
+            const marioLooksHere =
+              (targetFacing === "right" && this.position.x >= target.x) ||
+              (targetFacing === "left" && this.position.x < target.x);
+
+            if (marioLooksHere && Math.random() < ORBIT_FLANK_FLIP_CHANCE) {
+              this.flankSide = this.flankSide === 1 ? -1 : 1;
+            }
+          }
+        }
+
         const flankX = target.x + this.flankSide * FLANK_OFFSET_X;
-        const flankY =
-          target.groundY + (this.flankSide > 0 ? FLANK_DEPTH_OFFSET : -FLANK_DEPTH_OFFSET);
+        const flankY = target.groundY + this.orbitDepth;
         const flankDx = flankX - this.position.x;
         const flankDy = flankY - this.position.groundY;
         const flankDistance = Math.hypot(flankDx, flankDy);
+        const beforeX = this.position.x;
+        const beforeY = this.position.groundY;
 
         if (flankDistance > 4) {
-          const beforeX = this.position.x;
           this.moveToward(flankDx, flankDy, flankDistance, this.speed, dt);
-          this.moving = Math.abs(this.position.x - beforeX) > 0.001;
+        } else {
+          // Deriva continua en profundidad: nunca del todo inmóvil.
+          this.position.groundY +=
+            Math.sign(this.orbitDepth) * this.speed * 0.25 * dt;
         }
+
+        this.moving =
+          Math.abs(this.position.x - beforeX) +
+            Math.abs(this.position.groundY - beforeY) >
+          0.001;
 
         break;
       }
@@ -399,6 +461,50 @@ export class Enemy {
     this.stateTimer = STAGGER_DURATION;
     this.releaseSlot();
     return true;
+  }
+
+  /**
+   * Bloqueo frontal estilo Final Fight: solo los enemigos estándar/tanque
+   * bloquean, y solo si Mario los presiona repetidamente desde el mismo
+   * ángulo frontal. Los remates, patada aérea y especial rompen la cadena.
+   * La presión se acumula también durante el aturdimiento, pero solo se
+   * bloquea cuando el enemigo vuelve a estar en guarda (chase/hesitate).
+   */
+  tryBlockFrontal(fromX: number, bypassGuard: boolean): boolean {
+    const blockable = !this.frozen && (this.kind === "basic" || this.tank);
+    const frontal =
+      (this.facing === "right" && fromX >= this.position.x) ||
+      (this.facing === "left" && fromX <= this.position.x);
+    const vulnerable =
+      this.state !== "air" &&
+      this.state !== "lying" &&
+      this.state !== "gettingUp" &&
+      this.health > 0;
+
+    if (bypassGuard || !blockable || !frontal || !vulnerable) {
+      this.frontalPressure = 0;
+      this.pressureTimer = 0;
+      return false;
+    }
+
+    const side: 1 | -1 = fromX >= this.position.x ? 1 : -1;
+
+    if (this.pressureTimer > 0 && side === this.pressureSide) {
+      this.frontalPressure += 1;
+    } else {
+      this.frontalPressure = 1;
+    }
+
+    this.pressureSide = side;
+    this.pressureTimer = BLOCK_CHAIN_WINDOW;
+
+    const guarding = this.state === "chase" || this.state === "hesitate";
+
+    return (
+      guarding &&
+      this.frontalPressure >= BLOCK_CHAIN_MIN &&
+      Math.random() < BLOCK_CHANCE
+    );
   }
 
   private updateAnimClock(dt: number): void {
