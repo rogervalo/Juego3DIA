@@ -15,7 +15,8 @@ async function boot(target: HTMLCanvasElement): Promise<void> {
     firstSheet,
     secondSheet,
     thirdSheet,
-    enemyMainSheet,
+    enemyWalkSheet,
+    enemyCombatSheet,
     enemyKnockdownSheet,
     zoneBgsResult,
     propsResult,
@@ -23,7 +24,8 @@ async function boot(target: HTMLCanvasElement): Promise<void> {
     SpriteSheetLoader.loadSheet1(),
     SpriteSheetLoader.loadSheet2(),
     SpriteSheetLoader.loadSheet3(),
-    SpriteSheetLoader.loadEnemyMain(),
+    SpriteSheetLoader.loadEnemyWalk(),
+    SpriteSheetLoader.loadEnemyCombat(),
     SpriteSheetLoader.loadEnemyKnockdown(),
     SpriteSheetLoader.loadZoneBackgrounds(),
     SpriteSheetLoader.loadPropsSheet(),
@@ -35,7 +37,8 @@ async function boot(target: HTMLCanvasElement): Promise<void> {
     thirdSheet,
   );
   const enemySprites = SpriteSheetLoader.createEnemySprites(
-    enemyMainSheet,
+    enemyWalkSheet,
+    enemyCombatSheet,
     enemyKnockdownSheet,
   );
   const zoneStreets = SpriteSheetLoader.createZoneTextures(zoneBgsResult);

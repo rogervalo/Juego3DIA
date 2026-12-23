@@ -104,7 +104,8 @@ export interface EnemySpriteSheet {
 }
 
 export interface EnemySprites {
-  main: EnemySpriteSheet;
+  walk: EnemySpriteSheet;
+  combat: EnemySpriteSheet;
   knockdown?: EnemySpriteSheet;
   refHeight: number;
 }

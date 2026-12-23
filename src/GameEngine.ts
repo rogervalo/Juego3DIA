@@ -22,6 +22,8 @@ import type {
 } from "./types";
 
 const ENEMY_ANIM_FRAME_MS = 140;
+const ENEMY_WALK_FRAME_MS = 130;
+const ENEMY_ATTACK_PREP_MS = 120;
 const HIT_STOP_DURATION = 0.045;
 const SHAKE_DURATION = 0.18;
 const SHAKE_AMPLITUDE = 6;
@@ -1377,13 +1379,20 @@ export class GameEngine {
     enemy: Enemy,
     sprites: EnemySprites,
   ): { image: HTMLImageElement; rect: PoseRect } {
-    const main = sprites.main;
+    const walk = sprites.walk;
+    const combat = sprites.combat;
     const knock = sprites.knockdown;
-    const mainFrame = (
+    const walkFrame = (
       index: number,
     ): { image: HTMLImageElement; rect: PoseRect } => ({
-      image: main.image,
-      rect: main.rects[index] ?? main.rects[0] ?? EMPTY_RECT,
+      image: walk.image,
+      rect: walk.rects[index] ?? walk.rects[0] ?? EMPTY_RECT,
+    });
+    const combatFrame = (
+      index: number,
+    ): { image: HTMLImageElement; rect: PoseRect } => ({
+      image: combat.image,
+      rect: combat.rects[index] ?? combat.rects[0] ?? EMPTY_RECT,
     });
     const knockFrame = (
       index: number,
@@ -1395,28 +1404,39 @@ export class GameEngine {
     const alternate = (
       first: { image: HTMLImageElement; rect: PoseRect },
       second: { image: HTMLImageElement; rect: PoseRect },
+      frameMs: number,
     ): { image: HTMLImageElement; rect: PoseRect } =>
-      frameIndexAt(enemy.animTime * 1000, ENEMY_ANIM_FRAME_MS, 2) === 0
-        ? first
-        : second;
+      frameIndexAt(enemy.animTime * 1000, frameMs, 2) === 0 ? first : second;
 
     switch (enemy.state) {
       case "chase":
         return enemy.moving
-          ? alternate(mainFrame(0), mainFrame(1))
-          : mainFrame(0);
+          ? alternate(
+              walkFrame(1),
+              walkFrame(2),
+              ENEMY_WALK_FRAME_MS,
+            )
+          : walkFrame(0);
       case "attack":
-        return mainFrame(3);
+        return enemy.animTime * 1000 < ENEMY_ATTACK_PREP_MS
+          ? combatFrame(0)
+          : combatFrame(1);
       case "stagger":
-        return alternate(mainFrame(4), knockFrame(0, mainFrame(4)));
+        return alternate(
+          combatFrame(2),
+          combatFrame(3),
+          ENEMY_ANIM_FRAME_MS,
+        );
       case "air":
-        return alternate(knockFrame(1, mainFrame(4)), knockFrame(2, mainFrame(4)));
+        return enemy.position.vy > 0
+          ? knockFrame(0, combatFrame(2))
+          : knockFrame(1, combatFrame(2));
       case "lying":
-        return knockFrame(3, mainFrame(4));
+        return knockFrame(2, combatFrame(2));
       case "gettingUp":
-        return knockFrame(4, mainFrame(4));
+        return knockFrame(3, combatFrame(2));
       default:
-        return mainFrame(0);
+        return walkFrame(0);
     }
   }
 

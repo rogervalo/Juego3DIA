@@ -48,11 +48,6 @@ export interface LoadedAnimationSheet {
   frames: PoseRect[];
 }
 
-interface CellSearchOverride {
-  leftShift?: number;
-  minY?: number;
-}
-
 export function imageForPose(
   set: SpriteSet,
   pose: PlayerPose,
@@ -290,14 +285,16 @@ export class SpriteSheetLoader {
     return this.loadAnimationSheet("/sprites/mario_walk_run.png", 6, 1);
   }
 
-  static loadEnemyMain(): Promise<LoadedAnimationSheet | null> {
-    return this.loadAnimationSheet("/sprites/enemy1.png", 5, 1);
+  static loadEnemyWalk(): Promise<LoadedAnimationSheet | null> {
+    return this.loadIslandSheet("/sprites/enemy1_walk.png", 4);
+  }
+
+  static loadEnemyCombat(): Promise<LoadedAnimationSheet | null> {
+    return this.loadIslandSheet("/sprites/enemy1_combat.png", 4);
   }
 
   static loadEnemyKnockdown(): Promise<LoadedAnimationSheet | null> {
-    return this.loadAnimationSheet("/sprites/enemy1_knockdown.png", 5, 1, {
-      3: { leftShift: 90, minY: 851 },
-    });
+    return this.loadIslandSheet("/sprites/enemy1_knockdown.png", 4);
   }
 
   static loadStreetBg(): Promise<HTMLImageElement | null> {
@@ -385,26 +382,32 @@ export class SpriteSheetLoader {
   }
 
   static createEnemySprites(
-    first: PromiseSettledResult<LoadedAnimationSheet | null>,
-    second?: PromiseSettledResult<LoadedAnimationSheet | null>,
+    walkResult: PromiseSettledResult<LoadedAnimationSheet | null>,
+    combatResult: PromiseSettledResult<LoadedAnimationSheet | null>,
+    knockdownResult?: PromiseSettledResult<LoadedAnimationSheet | null>,
   ): EnemySprites | null {
-    if (first.status !== "fulfilled") {
+    if (
+      walkResult.status !== "fulfilled" ||
+      combatResult.status !== "fulfilled"
+    ) {
       return null;
     }
 
-    const main = first.value;
+    const walk = walkResult.value;
+    const combat = combatResult.value;
 
-    if (!main || main.frames.length !== 5) {
+    if (
+      !walk ||
+      !combat ||
+      walk.frames.length !== 4 ||
+      combat.frames.length !== 4 ||
+      !this.areValidFrames(walk.frames) ||
+      !this.areValidFrames(combat.frames)
+    ) {
       return null;
     }
 
-    for (const rect of main.frames) {
-      if (rect.sw <= 0 || rect.sh <= 0) {
-        return null;
-      }
-    }
-
-    const ref = main.frames[0];
+    const ref = walk.frames[0];
 
     if (!ref) {
       return null;
@@ -416,26 +419,29 @@ export class SpriteSheetLoader {
       return null;
     }
 
-    if (second && second.status === "fulfilled") {
-      const knockdown = second.value;
+    const sprites: EnemySprites = {
+      walk: { image: walk.image, rects: walk.frames },
+      combat: { image: combat.image, rects: combat.frames },
+      refHeight,
+    };
+
+    if (knockdownResult && knockdownResult.status === "fulfilled") {
+      const knockdown = knockdownResult.value;
 
       if (
         knockdown &&
-        knockdown.frames.length === 5 &&
-        knockdown.frames.every((rect) => rect.sw > 0 && rect.sh > 0)
+        knockdown.frames.length === 4 &&
+        this.areValidFrames(knockdown.frames)
       ) {
-        return {
-          main: { image: main.image, rects: main.frames },
-          knockdown: { image: knockdown.image, rects: knockdown.frames },
-          refHeight,
-        };
+        sprites.knockdown = { image: knockdown.image, rects: knockdown.frames };
       }
     }
 
-    return {
-      main: { image: main.image, rects: main.frames },
-      refHeight,
-    };
+    return sprites;
+  }
+
+  private static areValidFrames(frames: readonly PoseRect[]): boolean {
+    return frames.every((rect) => rect.sw > 0 && rect.sh > 0);
   }
 
   static createSpriteSet(
@@ -619,7 +625,6 @@ export class SpriteSheetLoader {
     path: string,
     columns: number,
     rows: number,
-    cellOverrides?: Partial<Record<number, CellSearchOverride>>,
   ): Promise<LoadedAnimationSheet | null> {
     try {
       const image = await this.loadImage(path);
@@ -628,13 +633,35 @@ export class SpriteSheetLoader {
         return null;
       }
 
-      const frames = this.scanCells(
-        image,
-        columns,
-        rows,
-        columns * rows,
-        cellOverrides,
-      );
+      const frames = this.scanCells(image, columns, rows, columns * rows);
+
+      if (!frames) {
+        return null;
+      }
+
+      return { image, frames };
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Carga una hoja de poses separadas por columnas vacías (islas de
+   * píxeles no transparentes) en lugar de dividir el ancho en una
+   * rejilla fija que recortaría poses acostadas o estiradas.
+   */
+  private static async loadIslandSheet(
+    path: string,
+    expectedCount: number,
+  ): Promise<LoadedAnimationSheet | null> {
+    try {
+      const image = await this.loadImage(path);
+
+      if (!image) {
+        return null;
+      }
+
+      const frames = this.scanIslands(image, expectedCount);
 
       if (!frames) {
         return null;
@@ -683,44 +710,39 @@ export class SpriteSheetLoader {
     return rects;
   }
 
-    private static scanCells(
-      image: HTMLImageElement,
-      columns: number,
-      rows: number,
-      count: number,
-      cellOverrides?: Partial<Record<number, CellSearchOverride>>,
-    ): PoseRect[] | null {
-      const canvas = document.createElement("canvas");
-      canvas.width = image.naturalWidth;
-      canvas.height = image.naturalHeight;
+  private static scanCells(
+    image: HTMLImageElement,
+    columns: number,
+    rows: number,
+    count: number,
+  ): PoseRect[] | null {
+    const canvas = document.createElement("canvas");
+    canvas.width = image.naturalWidth;
+    canvas.height = image.naturalHeight;
 
-      const context = canvas.getContext("2d", { willReadFrequently: true });
+    const context = canvas.getContext("2d", { willReadFrequently: true });
 
-      if (!context) {
-        return null;
-      }
+    if (!context) {
+      return null;
+    }
 
-      context.drawImage(image, 0, 0);
+    context.drawImage(image, 0, 0);
 
-      const cells: PoseRect[] = [];
+    const cells: PoseRect[] = [];
 
-      for (let index = 0; index < count; index += 1) {
-        const column = index % columns;
-        const row = Math.floor(index / columns);
-        const override = cellOverrides?.[index];
-        const x0 = Math.max(
-          0,
-          Math.round((column * canvas.width) / columns) - (override?.leftShift ?? 0),
-        );
-        const x1 = Math.min(
-          canvas.width,
-          Math.round(((column + 1) * canvas.width) / columns),
-        );
-        const y0 = Math.max(
-          Math.round((row * canvas.height) / rows),
-          override?.minY ?? 0,
-        );
-        const y1 = Math.round(((row + 1) * canvas.height) / rows);
+    for (let index = 0; index < count; index += 1) {
+      const column = index % columns;
+      const row = Math.floor(index / columns);
+      const x0 = Math.max(
+        0,
+        Math.round((column * canvas.width) / columns),
+      );
+      const x1 = Math.min(
+        canvas.width,
+        Math.round(((column + 1) * canvas.width) / columns),
+      );
+      const y0 = Math.round((row * canvas.height) / rows);
+      const y1 = Math.round(((row + 1) * canvas.height) / rows);
 
       const rect = this.scanAlphaBox(
         context,
@@ -738,6 +760,73 @@ export class SpriteSheetLoader {
     }
 
     return cells;
+  }
+
+  /**
+   * Escanea la hoja de izquierda a derecha detectando los grupos/islas
+   * horizontales de píxeles no transparentes (alfa > 0) separados por
+   * columnas vacías, y devuelve el rectángulo alfa exacto de cada isla.
+   */
+  private static scanIslands(
+    image: HTMLImageElement,
+    expectedCount: number,
+  ): PoseRect[] | null {
+    const canvas = document.createElement("canvas");
+    canvas.width = image.naturalWidth;
+    canvas.height = image.naturalHeight;
+
+    const context = canvas.getContext("2d", { willReadFrequently: true });
+
+    if (!context) {
+      return null;
+    }
+
+    context.drawImage(image, 0, 0);
+
+    const { width, height } = canvas;
+    const data = context.getImageData(0, 0, width, height).data;
+    const counts = new Array<number>(width).fill(0);
+    const tops = new Array<number>(width).fill(-1);
+
+    for (let x = 0; x < width; x += 1) {
+      let count = 0;
+      let top = -1;
+
+      for (let y = 0; y < height; y += 1) {
+        const alpha = data[(y * width + x) * 4 + 3] ?? 0;
+
+        if (alpha > 0) {
+          count += 1;
+
+          if (top < 0) {
+            top = y;
+          }
+        }
+      }
+
+      counts[x] = count;
+      tops[x] = top;
+    }
+
+    const runs = planHorizontalIslands(counts, tops, expectedCount);
+
+    if (!runs) {
+      return null;
+    }
+
+    const frames: PoseRect[] = [];
+
+    for (const [start, end] of runs) {
+      const rect = this.scanAlphaBox(context, start, 0, end - start + 1, height);
+
+      if (!rect) {
+        return null;
+      }
+
+      frames.push(rect);
+    }
+
+    return frames;
   }
 
   private static scanAlphaBox(
